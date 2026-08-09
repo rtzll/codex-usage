@@ -67,7 +67,8 @@ class UsageEvent:
 
 @dataclass
 class SessionFileResult:
-    session_id: str | None
+    thread_id: str | None
+    root_session_id: str | None
     events: list[UsageEvent]
 
 
@@ -246,6 +247,20 @@ def iter_flat_session_files(
         yield path
 
 
+def iter_recently_modified_session_files(
+    root: Path,
+    since: datetime,
+) -> Iterator[Path]:
+    modified_since = since.timestamp()
+    # A long-lived session can contain recent events despite an old filename date.
+    for path in sorted(root.glob("**/*.jsonl")):
+        try:
+            if path.stat().st_mtime >= modified_since:
+                yield path
+        except OSError:
+            continue
+
+
 def iter_session_files(
     codex_root: Path,
     *,
@@ -266,6 +281,7 @@ def iter_session_files(
         iterators = (
             chain(
                 iter_partitioned_session_files(root, scan_since, bounded_until),
+                iter_recently_modified_session_files(root, since),
                 iter_flat_session_files(root, scan_since, bounded_until),
             )
             for root in existing_roots
@@ -326,14 +342,15 @@ def diff_usage(
 
 
 def read_session_usage(path: Path) -> SessionFileResult:
-    session_id: str | None = None
+    thread_id: str | None = None
+    root_session_id: str | None = None
     events: list[UsageEvent] = []
     previous_total_usage: TokenUsage | None = None
 
     try:
         with path.open("r", encoding="utf-8") as handle:
             for line in handle:
-                needs_session_meta = session_id is None and '"session_meta"' in line
+                needs_session_meta = thread_id is None and '"session_meta"' in line
                 needs_token_count = '"event_msg"' in line and '"token_count"' in line
                 if not needs_session_meta and not needs_token_count:
                     continue
@@ -342,16 +359,27 @@ def read_session_usage(path: Path) -> SessionFileResult:
                 if obj is None:
                     continue
 
-                if obj.get("type") == "session_meta" and session_id is None:
+                if obj.get("type") == "session_meta" and thread_id is None:
                     payload = as_json_object(obj.get("payload"))
                     if payload is not None:
-                        session_id = first_string(
+                        thread_id = first_string(
+                            payload.get("id"),
+                            payload.get("thread_id"),
+                            payload.get("threadId"),
                             payload.get("session_id"),
                             payload.get("sessionId"),
-                            payload.get("id"),
+                            obj.get("id"),
+                            obj.get("thread_id"),
+                            obj.get("threadId"),
                             obj.get("session_id"),
                             obj.get("sessionId"),
-                            obj.get("id"),
+                        )
+                        root_session_id = first_string(
+                            payload.get("session_id"),
+                            payload.get("sessionId"),
+                            payload.get("root_session_id"),
+                            payload.get("rootSessionId"),
+                            thread_id,
                         )
 
                 payload = as_json_object(obj.get("payload"))
@@ -397,9 +425,13 @@ def read_session_usage(path: Path) -> SessionFileResult:
                         )
                     )
     except OSError:
-        return SessionFileResult(session_id=None, events=[])
+        return SessionFileResult(thread_id=None, root_session_id=None, events=[])
 
-    return SessionFileResult(session_id=session_id, events=events)
+    return SessionFileResult(
+        thread_id=thread_id,
+        root_session_id=root_session_id,
+        events=events,
+    )
 
 
 def in_range(
@@ -590,22 +622,23 @@ def main() -> int:
 
     grouped: defaultdict[str, AggregateRow] = defaultdict(AggregateRow)
     bucket_sessions: dict[str, set[str]] = defaultdict(set)
-    included_sessions = 0
-    skipped_sessions = 0
-    seen_session_ids: set[str] = set()
+    discovered_session_ids: set[str] = set()
+    sessions_with_events: set[str] = set()
+    included_session_ids: set[str] = set()
+    seen_thread_ids: set[str] = set()
 
     for path in iter_session_files(codex_root, since=since_dt, until=until_dt):
         result = read_session_usage(path)
-        if result.session_id and result.session_id in seen_session_ids:
+        if result.thread_id and result.thread_id in seen_thread_ids:
             continue
-        if result.session_id:
-            seen_session_ids.add(result.session_id)
+        if result.thread_id:
+            seen_thread_ids.add(result.thread_id)
 
+        session_key = result.root_session_id or result.thread_id or str(path)
+        discovered_session_ids.add(session_key)
         if not result.events:
-            skipped_sessions += 1
             continue
-
-        session_key = result.session_id or str(path)
+        sessions_with_events.add(session_key)
         session_buckets: set[str] = set()
         session_included = False
 
@@ -626,10 +659,12 @@ def main() -> int:
         if not session_included:
             continue
 
-        included_sessions += 1
+        included_session_ids.add(session_key)
         for key in session_buckets:
             bucket_sessions[key].add(session_key)
 
+    included_sessions = len(included_session_ids)
+    skipped_sessions = len(discovered_session_ids - sessions_with_events)
     for key, session_keys in bucket_sessions.items():
         grouped[key].sessions = len(session_keys)
 
