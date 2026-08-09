@@ -629,6 +629,10 @@ def main() -> int:
 
     for path in iter_session_files(codex_root, since=since_dt, until=until_dt):
         result = read_session_usage(path)
+        # Subagent rollouts include a copy of their parent thread's token history.
+        if result.root_session_id and result.thread_id != result.root_session_id:
+            continue
+
         if result.thread_id and result.thread_id in seen_thread_ids:
             continue
         if result.thread_id:
