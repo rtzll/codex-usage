@@ -113,9 +113,12 @@ test "compressed and plain files read the same" {
         std.sys.Fs.make_dir_all("/s")?
         std.sys.Fs.write("/s/a.jsonl.zst", std.compress.zstd.compress(plain))?
         std.sys.Fs.write("/s/b.jsonl", plain)?
-        let packed = totals(read_rollout("/s/a.jsonl.zst")?)
+        // One reader for both, because workers reuse theirs.
+        let reader = Reader.new()
+        let packed = totals(reader.read("/s/a.jsonl.zst")?)
         assert packed.len() == 8
-        assert packed == totals(read_rollout("/s/b.jsonl")?)
+        assert packed == totals(reader.read("/s/b.jsonl")?)
+        assert packed == totals(reader.read("/s/a.jsonl.zst")?)
     }
 }
 

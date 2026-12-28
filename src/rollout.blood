@@ -28,6 +28,13 @@ pub struct Scanner {
 
 pub fn Scanner.new() -> Scanner { Scanner { doc: std.json.Doc.new() } }
 
+/// Hands over what was found and gets ready for the next file, keeping the parser's memory.
+pub fn Scanner.take(mut s: Scanner) -> Rollout {
+    s.created = .None
+    s.source = .Nothing
+    std.mem.replace(mut s.found, Rollout {})
+}
+
 priv fn text(node: Option<std.json.DocNode>) -> str {
     if node is .Some(n) { n.as_str() ?? "" } else { "" }
 }

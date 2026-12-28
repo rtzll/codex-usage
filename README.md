@@ -37,6 +37,22 @@ codex-usage --by month --json
 - Usage belongs to the moment of each response, not to the start of the session.
 - Since September 2026 Codex records the exact usage of every response. For older sessions, usage is worked out from running totals.
 
+## Speed
+
+The first version was a [Python script](https://github.com/rtzll/codex-usage/blob/93592b9/codex-usage.py). Seven days of sessions, more than 3 GB, on an M1 Pro:
+
+| | Time | Memory |
+| --- | ---: | ---: |
+| Python | 5.48 s | 393 MiB |
+| Blood, direct port with identical output | 0.24 s | 135 MiB |
+| Blood, this version | 0.19 s | 150 MiB |
+
+The port also reads files in parallel. Limited to one thread, it takes 0.69 s.
+
+This version reads the full history, 3,608 files and 8.8 GB once decompressed, in about a second. The Python script can't read compressed sessions.
+
+Means of eight runs with `hyperfine` 2.0.0, files already in the page cache, Python 3.15.3 and Blood 0.0.25.
+
 ## Develop
 
 `just check` type checks, lints and runs the tests. The accounting rules live in [src/rollout.blood](src/rollout.blood).
