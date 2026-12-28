@@ -103,7 +103,8 @@ pub fn read_all(paths: Vec<str>) -> Vec<Rollout> needs { std.sys.Fs, std.tasks.T
     let parts = std.tasks.run_workers(workers) { _ =>
         let reader = Reader.new()
         let done: Vec<(u64, Rollout)> = []
-        while true {
+        // Quitting the chart early shouldn't wait for files nobody will see.
+        while !std.tasks.scope_cancelled() {
             let taken = claimed.fetch_add(1, .Relaxed)
             if taken >= count { break }
             let i = count - 1 - taken

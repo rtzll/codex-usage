@@ -1,0 +1,285 @@
+namespace codex_usage
+
+/// The ranges you can flip through. Days and months are UTC, like the reports.
+@derive(Copy, Eq, Show)
+pub enum Span { Week, Month, Year, All }
+
+pub fn Span.name(s: Span) -> str {
+    match s { .Week => "7 days", .Month => "30 days", .Year => "12 months", .All => "All" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step { Back, Ahead, First, Last }
+
+pub enum Msg {
+    Loaded { rollouts: Vec<Rollout> },
+    Show { span: Span },
+}
+
+/// One screen: a range, its bars and the selected one.
+pub struct Explorer {
+    pub now: i64,
+    pub files: u64 = 0,
+    pub ready: bool = false,
+    pub span: Span = .Month,
+    pub report: Report = Report {},
+    pub picked: u64 = 0,
+    priv rollouts: Vec<Rollout> = [],
+}
+
+priv fn first_of_month(date: std.time.Date) -> std.time.Date { std.time.Date { day: 1, ..date } }
+
+/// Every day or month from the start of the span to today, including quiet ones.
+priv fn Explorer.keys(e: Explorer) -> Vec<str> {
+    let today = date_of(e.now)
+    let keys: Vec<str> = []
+    match e.span {
+        .Week | .Month => {
+            let days: i64 = if e.span == .Week { 7 } else { 30 }
+            for back in 0..days { keys.push(bucket_key(midnight(std.time.add_days(today, back + 1 - days)), .Day)) }
+        },
+        .Year | .All => {
+            let month = std.time.add_months(first_of_month(today), -11)
+            if e.span == .All {
+                month = first_of_month(today)
+                for rollout in e.rollouts {
+                    for event in rollout.events {
+                        if event.at < midnight(month) { month = first_of_month(date_of(event.at)) }
+                    }
+                }
+            }
+            while midnight(month) <= e.now {
+                keys.push(bucket_key(midnight(month), .Month))
+                month = std.time.add_months(month, 1)
+            }
+        },
+    }
+    keys
+}
+
+priv fn Explorer.refresh(mut e: Explorer) {
+    let today = date_of(e.now)
+    let (since, by): (Option<i64>, Bucket) = match e.span {
+        .Week => (.Some(midnight(std.time.add_days(today, -6))), .Day),
+        .Month => (.Some(midnight(std.time.add_days(today, -29))), .Day),
+        .Year => (.Some(midnight(std.time.add_months(first_of_month(today), -11))), .Month),
+        .All => (.None, .Month),
+    }
+    let report = summarize(e.rollouts, Range { since, until: .Some(e.now) }, by)
+    let used = std.mem.take(mut report.rows)
+    let at: u64 = 0
+    for key in e.keys() {
+        if at < used.len() && used[at].key == key {
+            report.rows.push(used[at].clone())
+            at += 1
+        } else {
+            report.rows.push(Row { key: key.clone() })
+        }
+    }
+    e.report = move report
+    e.step(.Last)
+    // Start on the latest day that has something to show.
+    while e.picked > 0 && e.report.rows[e.picked].sessions == 0 { e.picked -= 1 }
+}
+
+pub fn Explorer.load(mut e: Explorer, move rollouts: Vec<Rollout>) {
+    e.rollouts = move rollouts
+    e.ready = true
+    e.refresh()
+}
+
+pub fn Explorer.show(mut e: Explorer, span: Span) {
+    e.span = span
+    if e.ready { e.refresh() }
+}
+
+pub fn Explorer.step(mut e: Explorer, step: Step) {
+    let count = e.report.rows.len()
+    if count == 0 { return }
+    e.picked = match step {
+        .Back => if e.picked > 0 { e.picked - 1 } else { 0 },
+        .Ahead => std.num.min(e.picked + 1, count - 1),
+        .First => 0,
+        .Last => count - 1,
+    }
+}
+
+/// `1.23B`, `345M`, `12.3K`: three digits are plenty in a chart.
+pub fn short(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let unit: u64 = 1000
+    let name = "K"
+    if n >= 999_500_000 { unit = 1_000_000_000; name = "B" }
+    else if n >= 999_500 { unit = 1_000_000; name = "M" }
+    let hundredths = (n * 100 + unit / 2) / unit
+    if hundredths >= 10_000 { return "${(n + unit / 2) / unit}$name" }
+    if hundredths >= 1000 {
+        let tenths = (n * 10 + unit / 2) / unit
+        return "${tenths / 10}.${tenths % 10}$name"
+    }
+    let rest = hundredths % 100
+    let zero = if rest < 10 { "0" } else { "" }
+    "${hundredths / 100}.$zero$rest$name"
+}
+
+pub fn percent(part: u64, whole: u64) -> str {
+    if whole == 0 { return "0%" }
+    let rounded = (part * 100 + whole / 2) / whole
+    if rounded == 0 && part > 0 { "<1%" } else { "$rounded%" }
+}
+
+/// The part of a bar inside one text row, `level` rows up. Bars are drawn in eighths of a cell, and
+/// anything above zero shows at least the thinnest one.
+pub fn bar_cell(value: u64, peak: u64, height: u64, level: u64) -> str {
+    if value == 0 || peak == 0 { return if level == 0 { "·" } else { " " } }
+    let eighths = std.num.max((value.to_f64() / peak.to_f64() * (height * 8).to_f64() + 0.5).to_u64(), 1)
+    let filled = std.num.min(eighths - std.num.min(eighths, level * 8), 8)
+    let glyphs: [str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    glyphs[filled].clone()
+}
+
+/// Bar and gap width for `count` bars in `columns` cells.
+pub fn bar_width(count: u64, columns: u64) -> (u64, u64) {
+    let slot = std.num.clamp(columns / std.num.max(count, 1), 1, 8)
+    if slot == 1 { (1, 0) } else { (slot - 1, 1) }
+}
+
+priv fn chart_row(rows: [Row], r#from: u64, to: u64, peak: u64, height: u64, level: u64, bar: u64, gap: u64) -> str {
+    let out = ""
+    for i in r#from..to {
+        out.push(bar_cell(rows[i].usage.total, peak, height, level).repeat(bar))
+        out.push(" ".repeat(gap))
+    }
+    out
+}
+
+/// `Sat 26 Dec 2026` or `December 2026`.
+pub fn long_date(key: str) -> str {
+    let whole = if key.len() == 7 { "$key-01" } else { key.clone() }
+    let date = std.time.parse_date(whole) catch { std.Malformed { .. } => return key.clone() }
+    if key.len() == 7 { return "${std.time.month_long(date.month)} ${date.year}" }
+    "${std.time.weekday_short(std.time.weekday(date))} ${date.day.to_u64()} ${std.time.month_short(date.month)} ${date.year}"
+}
+
+priv fn draw_spans(e: Explorer, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.row(gap: 1) { mut v =>
+        for span in [Span.Week, Span.Month, Span.Year, Span.All] {
+            let on = span == e.span
+            v.button(
+                span.name(), span.name(), .Show { span },
+                foreground: if on { th.accent.foreground } else { th.quiet.foreground },
+                bold: on, underline: on,
+            )
+        }
+    }
+}
+
+priv fn draw_chart(e: Explorer, columns: u64, height: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let rows = e.report.rows
+    let peak: u64 = 0
+    for row in rows { peak = std.num.max(peak, row.usage.total) }
+    let (bar, gap) = bar_width(rows.len(), columns)
+    // Years of months can outgrow a narrow terminal. Keep the picked one in view.
+    let fits = std.num.max(columns / (bar + gap), 1)
+    let start = if rows.len() <= fits { 0 } else { std.num.min(e.picked - std.num.min(e.picked, fits - 1), rows.len() - fits) }
+    let end = std.num.min(start + fits, rows.len())
+    v.text("peak ${short(peak)}", foreground: th.faint.foreground)
+    for down in 0..height {
+        let level = height - 1 - down
+        v.rich { mut v =>
+            v.span(chart_row(rows, start, e.picked, peak, height, level, bar, gap), foreground: th.quiet.foreground)
+            v.span(chart_row(rows, e.picked, e.picked + 1, peak, height, level, bar, gap), foreground: th.accent.foreground)
+            v.span(chart_row(rows, e.picked + 1, end, peak, height, level, bar, gap), foreground: th.quiet.foreground)
+        }
+    }
+    let first = rows[start].key
+    let last = rows[end - 1].key
+    let width = (end - start) * (bar + gap) - gap
+    v.text("$first${pad_left(last, width - std.num.min(width, first.len()))}", foreground: th.faint.foreground)
+}
+
+priv fn draw_line(mut v: tui.View<Msg>, name: str, value: str, note: str) {
+    let th = v.theme()
+    v.rich { mut v =>
+        v.span(pad_right(name, 11), foreground: th.quiet.foreground)
+        v.span(pad_left(value, 16), foreground: th.text.foreground)
+        v.span("  $note", foreground: th.faint.foreground)
+    }
+}
+
+priv fn draw_details(row: Row, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let u = row.usage
+    let plural = if row.sessions == 1 { "session" } else { "sessions" }
+    v.rich { mut v =>
+        v.span(long_date(row.key), foreground: th.accent.foreground, bold: true)
+        v.span("  ${grouped(row.sessions)} $plural", foreground: th.quiet.foreground)
+    }
+    draw_line(mut v, "Total", grouped(u.total), "")
+    draw_line(mut v, "Input", grouped(u.input), "")
+    draw_line(mut v, "Cached", grouped(u.cached), "${percent(u.cached, u.input)} of input")
+    draw_line(mut v, "Output", grouped(u.output), "")
+    draw_line(mut v, "Reasoning", grouped(u.reasoning), "${percent(u.reasoning, u.output)} of output")
+    draw_line(mut v, "Subagents", grouped(row.subagents), "${percent(row.subagents, u.total)} of total")
+}
+
+/// Rows the screen needs besides the bars, with and without breathing room.
+priv const FRAME_ROWS: u64 = 17
+priv const TIGHT_ROWS: u64 = 12
+
+pub fn draw(e: Explorer, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let columns = v.cols.to_u64()
+    let lines = v.rows.to_u64()
+    let tight = lines < FRAME_ROWS + 3
+    v.col(width: .Fill, height: .Fill, padding: if tight { .x(2) } else { .xy(2, 1) }) { mut v =>
+        if !e.ready {
+            v.text("Codex usage", bold: true)
+            v.text("Reading ${grouped(e.files)} session files", foreground: th.quiet.foreground)
+        } else {
+            let sessions = if e.report.sessions == 1 { "session" } else { "sessions" }
+            v.rich { mut v =>
+                v.span("${short(e.report.total.total)} tokens", foreground: th.title.foreground, bold: true)
+                v.span("  ${grouped(e.report.sessions)} $sessions", foreground: th.quiet.foreground)
+                if e.report.unreadable > 0 {
+                    v.span("  ${e.report.unreadable} files unreadable", foreground: th.warn.foreground)
+                }
+            }
+            draw_spans(e, mut v)
+            if !tight { v.text("") }
+            let frame = if tight { TIGHT_ROWS } else { FRAME_ROWS }
+            let height = std.num.clamp(lines - std.num.min(lines, frame), 3, 16)
+            draw_chart(e, columns - std.num.min(columns, 4), height, mut v)
+            if !tight { v.text("") }
+            draw_details(e.report.rows[e.picked], mut v)
+        }
+        if !tight { v.text("") }
+        v.text("←/→ move   1-4 range   q quit", foreground: th.faint.foreground)
+    }
+}
+
+priv fn is_key(event: terminal.Event, code: u32) -> bool { tui.matches_chord(tui.chord(code, 0), event) }
+
+pub fn on_key(mut e: Explorer, event: terminal.Event) -> tui.Action {
+    if is_key(event, 'q') || is_key(event, terminal.KEY_ESCAPE) { return .Quit }
+    if is_key(event, terminal.KEY_LEFT) || is_key(event, 'h') { e.step(.Back) }
+    else if is_key(event, terminal.KEY_RIGHT) || is_key(event, 'l') { e.step(.Ahead) }
+    else if is_key(event, terminal.KEY_HOME) { e.step(.First) }
+    else if is_key(event, terminal.KEY_END) { e.step(.Last) }
+    else if is_key(event, '1') { e.show(.Week) }
+    else if is_key(event, '2') { e.show(.Month) }
+    else if is_key(event, '3') { e.show(.Year) }
+    else if is_key(event, '4') { e.show(.All) }
+    else { return .None }
+    .Redraw
+}
+
+pub fn on_message(mut e: Explorer, move msg: Msg) -> tui.Action {
+    match move msg {
+        .Loaded { rollouts } => e.load(move rollouts),
+        .Show { span } => e.show(span),
+    }
+    .Redraw
+}

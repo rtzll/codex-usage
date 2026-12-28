@@ -3,8 +3,10 @@ namespace codex_usage
 priv const HELP: str = """
 usage: codex-usage [--since DATE] [--until DATE] [--past N(D|W|M|Y)]
                    [--by none|day|month] [--json] [--root PATH]
+       codex-usage tui [--root PATH]
 
-Summarize Codex token usage from local session files.
+Summarize Codex token usage from local session files. `tui` opens a chart you
+can walk through by day or month.
 
   --since YYYY-MM-DD    first day to include (UTC)
   --until YYYY-MM-DD    last day to include (UTC)
@@ -72,11 +74,40 @@ priv fn expand(root: str) -> str needs { std.sys.Env } {
     if root == "~" { home } else { std.path.join(home, root[2..].clone()) }
 }
 
-priv fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
-    let .Some(options) = parse_args(std.os.args())? else {
-        std.sys.Stdio.write_out(HELP)?
-        return
+/// Opens the chart at once and reads the files behind it.
+priv fn explore(options: Options) -> u8
+    needs {
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } fails { Problem } {
+    let paths = discover(expand(options.root), Range {})?
+    let state = Explorer { now: std.sys.Clock.wall().ns, files: paths.len() }
+    let config = tui.RunConfig { title: "codex-usage" }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(4)
+    defer std.sync.Channel.release(inbox)
+    let waker = wake.waker()
+    let status = scope {
+        let reading = fork {
+            let rollouts = read_all(paths)
+            if inbox.try_send(Msg.Loaded { rollouts: move rollouts }) is .Ok(_) { let _ = waker.wake() }
+        }
+        let status = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => draw(s, mut v) },
+            { mut s, move msg => on_message(mut s, move msg) },
+            { mut s, event, _ => on_key(mut s, event) },
+        )
+        std.sync.Channel.close(inbox)
+        std.tasks.Task.cancel(move reading)
+        status
     }
+    if status == 0 { 0 } else { 1 }
+}
+
+priv fn report(options: Options) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
     let now = std.sys.Clock.wall().ns
     let range = resolve(options, now)?
     let root = expand(options.root)
@@ -89,8 +120,29 @@ priv fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
-        try { run()?; 0 } catch {
+    provide {
+        std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks,
+        std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+        try {
+            let args = std.os.args()
+            let chart = args.len() > 0 && args[0] == "tui"
+            if chart { args.remove(0)? }
+            let .Some(options) = parse_args(args)? else {
+                std.sys.Stdio.write_out(HELP)?
+                return 0
+            }
+            if !chart {
+                report(options)?
+                return 0
+            }
+            if args.len() > 0 && options != (Options { root: options.root.clone() }) {
+                fail usage_error("tui only takes --root")
+            }
+            if !std.sys.Stdio.is_tty(1) { fail Problem { why: "codex-usage tui needs a terminal" } }
+            explore(options)?
+        } catch {
+            std.NotFound { .. } => 1,
             Problem { why, code } => { std.sys.Stdio.eprintln(why); code },
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("codex-usage: $path: ${kind.message()}"); 1 },
         }

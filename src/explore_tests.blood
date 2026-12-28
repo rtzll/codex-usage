@@ -1,0 +1,88 @@
+namespace codex_usage
+
+priv fn event(when: str, total: u64) -> Event fails { std.Malformed } {
+    Event { at: std.time.parse_rfc3339(when)?.ns, usage: Usage { input: total, cached: total / 2, total } }
+}
+
+priv fn sample_explorer() -> Explorer fails { std.Malformed } {
+    let e = Explorer { now: std.time.parse_rfc3339("2026-12-28T12:00:00Z")?.ns, files: 1234 }
+    e.load([
+        Rollout { thread: "a", root: "a", events: [event("2025-02-03T08:00:00Z", 900)?, event("2026-12-02T08:00:00Z", 400)?, event("2026-12-26T08:00:00Z", 1_234_567_890)?] },
+        Rollout { thread: "b", root: "a", subagent: true, events: [event("2026-12-27T08:00:00Z", 345_678_901)?] },
+    ])
+    e
+}
+
+test "each span has a bar for every day or month" {
+    let e = sample_explorer()?
+    assert e.report.rows.len() == 30 && e.report.rows[0].key == "2026-11-29"
+    // Today is empty, so the latest day with usage is picked.
+    assert e.report.rows[e.picked].key == "2026-12-27"
+    e.show(.Week)
+    assert e.report.rows.len() == 7 && e.report.rows[0].key == "2026-12-22"
+    e.show(.Year)
+    assert e.report.rows.len() == 12 && e.report.rows[0].key == "2026-01"
+    e.show(.All)
+    assert e.report.rows.len() == 23 && e.report.rows[0].key == "2025-02"
+    assert e.report.total.total == 1_580_248_091
+}
+
+test "steps stay on the chart" {
+    let e = sample_explorer()?
+    e.step(.First); e.step(.Back)
+    assert e.picked == 0
+    e.step(.Last); e.step(.Ahead)
+    assert e.picked == 29
+    let blank = Explorer { now: 0 }
+    blank.step(.Back)
+    blank.load([])
+    assert blank.report.rows.len() == 30 && blank.picked == 0
+}
+
+test "numbers stay short" {
+    assert [short(n) for n in [0u64, 999, 1000, 12_340, 358_000_000, 999_600, 999_999_999, 1_234_567_890]]
+        == ["0", "999", "1.00K", "12.3K", "358M", "1.00M", "1.00B", "1.23B"]
+    assert percent(1, 1000) == "<1%" && percent(0, 0) == "0%" && percent(97, 100) == "97%"
+}
+
+test "bars fill from the bottom and never vanish" {
+    assert [bar_cell(100, 100, 2, level) for level in 0..2] == ["█", "█"]
+    assert [bar_cell(50, 100, 2, level) for level in 0..2] == ["█", " "]
+    assert [bar_cell(1, 1_000_000, 2, level) for level in 0..2] == ["▁", " "]
+    assert bar_cell(0, 100, 2, 0) == "·"
+}
+
+test "the screen shows the picked day at every size" {
+    let e = sample_explorer()?
+    for size in [(80u16, 24u16), (120, 40), (60, 20), (34, 16)] {
+        let app = tui.TestApp.new<Msg>(size.0, size.1)
+        app.draw { mut v => draw(e, mut v) }
+        assert app.contains("1.58B tokens")
+        assert app.contains("Sun 27 Dec 2026")
+        assert app.contains("345,678,901")
+        assert app.contains("q quit")
+    }
+}
+
+test "keys and clicks change the range" {
+    let e = sample_explorer()?
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(e, mut v) }
+    for (key, span) in [("1", Span.Week), ("2", Span.Month), ("3", Span.Year), ("4", Span.All)] {
+        let events = app.feed_bytes(key)
+        assert on_key(mut e, events[0]) == .Redraw
+        assert e.span == span
+    }
+    let left = app.feed_bytes(b"\x1b[D")
+    let picked = e.picked
+    assert on_key(mut e, left[0]) == .Redraw && e.picked + 1 == picked
+    let quit = app.feed_bytes(b"q")
+    assert on_key(mut e, quit[0]) == .Quit
+}
+
+test "loading says what it is reading" {
+    let e = Explorer { now: 0, files: 4321 }
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(e, mut v) }
+    assert app.contains("Reading 4,321 session files")
+}

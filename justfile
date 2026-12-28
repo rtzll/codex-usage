@@ -3,6 +3,7 @@ default:
 
 # Type check, lint and test
 check:
+    blood pkg fetch
     blood check
     blood lint . --dead
     blood test

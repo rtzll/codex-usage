@@ -2,6 +2,35 @@
 
 See how many tokens Codex has used on your machine, by day or month. Written in [Blood](https://blood-lang.org/).
 
+```text
+  1.03B tokens  38 sessions
+   7 days   30 days   12 months   All
+
+  peak 118M
+                  █
+  ▁               █               ▇
+  █ ▆             █               █
+  █ █       ▄     █               █   ▃   ▇ ▁
+  █ █     ▁ █     █             ▁ █   █   █ █
+  █ █     █ █     █             █ █   █   █ █     ▂
+  █ █     █ █   ▅ █ ▆       ▁   █ █   █   █ █     █       ▂
+  █ █     █ █   █ █ █       █   █ █ ▆ █   █ █     █       █ ▇
+  █ █ · · █ █ ▆ █ █ █ · · · █ · █ █ █ █ · █ █ · ▄ █ · · · █ █
+  2026-11-29                                       2026-12-28
+
+  Mon 28 Dec 2026  1 session
+  Total            24,160,000
+  Input            24,000,000
+  Cached           22,560,000  94% of input
+  Output              160,000
+  Reasoning            40,000  25% of output
+  Subagents                 0  0% of total
+
+  ←/→ move   1-4 range   q quit
+```
+
+*`codex-usage tui` with made-up sessions.*
+
 It reads the session files Codex keeps in `~/.codex`, including the ones it has compressed. Nothing leaves your machine. The files aren't an official Codex API, so treat the numbers as a good estimate.
 
 ## Install
@@ -9,12 +38,14 @@ It reads the session files Codex keeps in `~/.codex`, including the ones it has 
 With [Blood](https://github.com/anomalyco/blood) 0.0.25:
 
 ```sh
+blood pkg fetch
 blood build --release --lto thin -o codex-usage
 ```
 
 ## Use
 
 ```sh
+codex-usage tui                 # chart you can walk through
 codex-usage                     # everything, summed up
 codex-usage --past 14D --by day
 codex-usage --since 2026-03-01 --until 2026-03-07
@@ -28,6 +59,8 @@ codex-usage --by month --json
 | `--by none\|day\|month` | How to group the output |
 | `--json` | Machine-readable output |
 | `--root PATH` | Codex data folder, `~/.codex` by default |
+
+In the chart, use the arrow keys to move, `1` to `4` to change the range and `q` to quit.
 
 ## What is counted
 
