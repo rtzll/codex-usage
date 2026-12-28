@@ -1,0 +1,44 @@
+namespace codex_usage
+
+/// Token counters as Codex reports them. `input` includes `cached`, and `total` is input + output.
+@derive(Copy, Eq, Show)
+pub struct Usage {
+    pub input: u64 = 0,
+    pub cached: u64 = 0,
+    pub output: u64 = 0,
+    pub reasoning: u64 = 0,
+    pub total: u64 = 0,
+}
+
+priv fn drop_below(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// What was used between two cumulative snapshots. A counter that went down adds nothing.
+pub fn Usage.since(now: Usage, before: Usage) -> Usage {
+    Usage {
+        input: drop_below(now.input, before.input),
+        cached: drop_below(now.cached, before.cached),
+        output: drop_below(now.output, before.output),
+        reasoning: drop_below(now.reasoning, before.reasoning),
+        total: drop_below(now.total, before.total),
+    }
+}
+
+/// Cached input is part of input, so it can never exceed it.
+pub fn Usage.clamped(u: Usage) -> Usage { Usage { cached: std.num.min(u.cached, u.input), ..u } }
+
+pub fn Usage.is_zero(u: Usage) -> bool { u == Usage {} }
+
+pub fn Usage.add(mut sum: Usage, u: Usage) {
+    sum.input += u.input
+    sum.cached += u.cached
+    sum.output += u.output
+    sum.reasoning += u.reasoning
+    sum.total += u.total
+}
+
+/// Usage that became known at `at`, in Unix nanoseconds.
+@derive(Copy, Eq, Show)
+pub struct Event {
+    pub at: i64,
+    pub usage: Usage,
+}

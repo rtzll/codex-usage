@@ -1,0 +1,116 @@
+namespace codex_usage
+
+@derive(Copy, Eq, Show)
+pub enum Bucket { None, Day, Month }
+
+pub const DAY_NS: i64 = 86_400_000_000_000
+
+/// A bad command line. `code` is the exit status.
+@derive(Eq, Show)
+pub struct Problem { pub why: str, pub code: u8 = 1 }
+
+@derive(Eq)
+pub struct Options {
+    pub since: Option<str> = .None,
+    pub until: Option<str> = .None,
+    pub past: Option<str> = .None,
+    pub by: Bucket = .None,
+    pub json: bool = false,
+    pub root: str = "~/.codex",
+}
+
+/// Inclusive bounds in Unix nanoseconds.
+pub struct Range {
+    pub since: Option<i64> = .None,
+    pub until: Option<i64> = .None,
+    pub label: str = "all time",
+}
+
+pub fn midnight(date: std.time.Date) -> i64 { std.time.days_from_civil(date) * DAY_NS }
+
+pub fn date_of(at: i64) -> std.time.Date { std.time.utc(std.time.Timestamp { ns: at }).date }
+
+priv fn parse_day(raw: str) -> i64 fails { Problem } {
+    let date = std.time.parse_date(raw) catch {
+        std.Malformed { .. } => fail Problem { why: "invalid date '$raw', expected YYYY-MM-DD" },
+    }
+    midnight(date)
+}
+
+/// `14D`, `2W`, `1M` or `1Y` before `now`. Months and years follow the calendar.
+pub fn before(now: i64, raw: str) -> i64 fails { Problem } {
+    let bad = Problem { why: "invalid past range '$raw', expected format like 14D, 2W, 1M, or 1Y" }
+    if raw.len() < 2 || !std.bytes.is_ascii(raw) { fail bad }
+    let split = raw.len() - 1
+    for digit in std.bytes.of_str(raw[..split]) {
+        if digit < '0' || digit > '9' { fail bad }
+    }
+    let amount = std.num.parse_i64(raw[..split]) catch { std.Malformed { .. } | std.Overflow { .. } => fail bad }
+    if amount == 0 { fail Problem { why: "--past must be greater than zero" } }
+    if amount > 10_000 { fail Problem { why: "--past $raw is too far back" } }
+    let date = date_of(now)
+    let clock = now - midnight(date)
+    match raw.byte(split) {
+        'D' | 'd' => now - amount * DAY_NS,
+        'W' | 'w' => now - amount * 7 * DAY_NS,
+        'M' | 'm' => midnight(std.time.add_months(date, -amount)) + clock,
+        'Y' | 'y' => {
+            if amount > 200 { fail Problem { why: "--past $raw is too far back" } }
+            midnight(std.time.add_months(date, -amount * 12)) + clock
+        },
+        _ => fail bad,
+    }
+}
+
+/// Python's `datetime.isoformat()`: microseconds appear only when there are some.
+pub fn iso(at: i64) -> str {
+    let when = std.time.utc(std.time.Timestamp { ns: at })
+    let micros = when.time.nano.to_u64() / 1000
+    let out = std.time.format_date(when.date)
+    out.push("T")
+    out.push(two(when.time.hour.to_u64()))
+    out.push(":")
+    out.push(two(when.time.minute.to_u64()))
+    out.push(":")
+    out.push(two(when.time.second.to_u64()))
+    if micros > 0 {
+        let digits = "${1_000_000 + micros}"
+        out.push(".")
+        out.push(digits[1..])
+    }
+    out.push("+00:00")
+    out
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn resolve(options: Options, now: i64) -> Range fails { Problem } {
+    if options.past is .Some(raw) {
+        if options.since.is_some() || options.until.is_some() {
+            fail Problem { why: "--past cannot be combined with --since or --until" }
+        }
+        // Python's clock has microseconds.
+        let until = now - now % 1000
+        let since = before(until, raw)?
+        let name = raw.upper()
+        return Range { since: .Some(since), until: .Some(until), label: "past $name (${iso(since)} .. ${iso(until)})" }
+    }
+    let range = Range {}
+    let from_label = "start"
+    let to_label = "now"
+    if options.since is .Some(raw) {
+        range.since = .Some(parse_day(raw)?)
+        from_label = raw.clone()
+    }
+    if options.until is .Some(raw) {
+        range.until = .Some(parse_day(raw)? + DAY_NS - 1_000_000_000)
+        to_label = raw.clone()
+    }
+    if options.since.is_some() || options.until.is_some() { range.label = "$from_label .. $to_label" }
+    if range.since is .Some(a) {
+        if range.until is .Some(b) {
+            if a > b { fail Problem { why: "--since must be earlier than or equal to --until" } }
+        }
+    }
+    range
+}

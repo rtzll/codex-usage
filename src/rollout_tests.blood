@@ -1,0 +1,71 @@
+namespace codex_usage
+
+priv fn meta(id: str, session: str, source: str, at: str) -> str {
+    "{\"timestamp\":\"$at\",\"type\":\"session_meta\",\"payload\":{\"id\":\"$id\",\"session_id\":\"$session\",\"source\":$source}}\n"
+}
+
+priv fn tokens(input: u64, output: u64) -> str {
+    "{\"input_tokens\":$input,\"cached_input_tokens\":0,\"output_tokens\":$output,\"reasoning_output_tokens\":0,\"total_tokens\":${input + output}}"
+}
+
+/// A running total followed by what the last response added.
+priv fn count(at: str, total: str, last: str) -> str {
+    "{\"timestamp\":\"$at\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":$total,\"last_token_usage\":$last}}}\n"
+}
+
+priv fn scan(lines: Vec<str>) -> Rollout {
+    let scanner = Scanner.new()
+    scanner.feed(std.text.join(lines, ""))
+    let Scanner { found, .. } = move scanner
+    found
+}
+
+priv fn totals(rollout: Rollout) -> Vec<u64> { [event.usage.total for event in rollout.events] }
+
+priv const START: str = "2026-07-01T10:00:00.000Z"
+
+test "running totals become what each response used" {
+    let found = scan([
+        meta("a", "a", "\"cli\"", START),
+        count("2026-07-01T10:00:09Z", tokens(100, 10), tokens(100, 10)),
+        count("2026-07-01T10:00:10Z", tokens(100, 10), tokens(100, 10)),
+        count("2026-07-01T10:00:20Z", tokens(250, 30), tokens(150, 20)),
+    ])
+    assert totals(found) == [110, 170]
+}
+
+test "noise is skipped" {
+    let found = scan([
+        meta("a", "a", "\"cli\"", START),
+        "{\"type\":\"response_item\",\"payload\":{\"text\":\"\\\"token_count\\\" in a chat\"}}\n",
+        "{\"timestamp\":\"$START\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":null}}\n",
+        "not json \"token_count\"\n",
+        count("2026-07-01T10:00:20Z", tokens(70, 7), tokens(70, 7)),
+        "{\"timestamp\":\"2026-07-01T10:00:21Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"in",
+    ])
+    assert totals(found) == [77]
+}
+
+test "lines can be longer than a chunk" {
+    provide { std.sys.MemFs } {
+        let text = meta("a", "a", "\"cli\"", START)
+        for i in 1..5u64 {
+            text.push("{\"type\":\"response_item\",\"payload\":{\"text\":\"${"blood ".repeat(200_000)}\"}}\n")
+            text.push(count("2026-07-01T10:00:2${i}Z", tokens(100 * i, i), tokens(100, 1)))
+        }
+        std.sys.Fs.write("/a.jsonl", std.bytes.of_str(text))?
+        assert totals(read_rollout("/a.jsonl")?) == [101, 101, 101, 101]
+    }
+}
+
+test "session files are discovered, active ones first" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r/sessions/2026/07/01")?
+        std.sys.Fs.make_dir_all("/r/archived_sessions")?
+        for name in ["archived_sessions/z.jsonl", "sessions/2026/07/01/b.jsonl", "sessions/2026/07/01/a.jsonl", "sessions/old.json"] {
+            std.sys.Fs.write("/r/$name", [])?
+        }
+        assert discover("/r", Range {}, 0)? == ["/r/sessions/2026/07/01/a.jsonl", "/r/sessions/2026/07/01/b.jsonl", "/r/archived_sessions/z.jsonl"]
+        assert (try discover("/nowhere", Range {}, 0)) is .Err(_)
+    }
+}

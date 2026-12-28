@@ -1,0 +1,109 @@
+namespace codex_usage
+
+pub fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+pub fn pad_left(text: str, width: u64) -> str {
+    let out = " ".repeat(width - std.num.min(width, text.len()))
+    out.push(text)
+    out
+}
+
+pub fn pad_right(text: str, width: u64) -> str {
+    let out = text.clone()
+    out.push(" ".repeat(width - std.num.min(width, text.len())))
+    out
+}
+
+priv fn cells(row: Row) -> Vec<str> {
+    let u = row.usage
+    [row.key.clone(), grouped(row.sessions), grouped(u.input), grouped(u.cached), grouped(u.output), grouped(u.reasoning), grouped(u.total)]
+}
+
+pub fn render_text(report: Report, range: Range, by: Bucket) -> str {
+    let out = "Codex usage\nRange: ${range.label}\nSessions: ${report.sessions} included, ${report.skipped} skipped\n\n"
+    let u = report.total
+    let heading = match by {
+        .None => {
+            out.push("Input:      ${grouped(u.input)}\n")
+            out.push("Cached:     ${grouped(u.cached)}\n")
+            out.push("Output:     ${grouped(u.output)}\n")
+            out.push("Reasoning:  ${grouped(u.reasoning)}\n")
+            out.push("Total:      ${grouped(u.total)}\n")
+            return out
+        },
+        .Day => "day",
+        .Month => "month",
+    }
+    let lines: Vec<Vec<str>> = [[heading, "sessions", "input", "cached", "output", "reasoning", "total"]]
+    for row in report.rows { lines.push(cells(row)) }
+    lines.push(cells(Row { key: "total", sessions: report.sessions, usage: u }))
+
+    let widths: Vec<u64> = Vec.filled(lines[0].len(), 0)
+    for line in lines {
+        for i in 0..line.len() { widths[i] = std.num.max(widths[i], line[i].len()) }
+    }
+    for i in 0..lines.len() {
+        if i == 1 { rule(mut out, widths, "-") }
+        if i == lines.len() - 1 { rule(mut out, widths, "=") }
+        let line: Vec<str> = []
+        for c in 0..widths.len() {
+            line.push(if c == 0 { pad_right(lines[i][c], widths[c]) } else { pad_left(lines[i][c], widths[c]) })
+        }
+        out.push(std.text.join(line, "  "))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn rule(mut out: str, widths: Vec<u64>, mark: str) {
+    out.push(std.text.join([mark.repeat(w) for w in widths], "  "))
+    out.push("\n")
+}
+
+priv fn quoted(text: str) -> str { std.json.encode(text) }
+
+priv fn quoted_or_null(text: Option<str>) -> str { if text is .Some(t) { quoted(t) } else { "null" } }
+
+priv fn moment(at: Option<i64>) -> str { if at is .Some(t) { quoted(iso(t)) } else { "null" } }
+
+pub fn render_json(report: Report, options: Options, range: Range, root: str) -> str {
+    let past: Option<str> = if options.past is .Some(p) { .Some(p.upper()) } else { .None }
+    let by = match options.by { .None => "none", .Day => "day", .Month => "month" }
+    let out = "{\n"
+    out.push("  \"root\": ${quoted(root)},\n")
+    out.push("  \"sessions_root\": ${quoted(std.path.join(root, "sessions"))},\n")
+    out.push("  \"archived_sessions_root\": ${quoted(std.path.join(root, "archived_sessions"))},\n")
+    out.push("  \"range\": {\n")
+    out.push("    \"since\": ${quoted_or_null(options.since)},\n")
+    out.push("    \"until\": ${quoted_or_null(options.until)},\n")
+    out.push("    \"past\": ${quoted_or_null(past)},\n")
+    out.push("    \"resolved_since\": ${moment(range.since)},\n")
+    out.push("    \"resolved_until\": ${moment(range.until)},\n")
+    out.push("    \"label\": ${quoted(range.label)}\n  },\n")
+    out.push("  \"by\": \"$by\",\n")
+    out.push("  \"included_sessions\": ${report.sessions},\n")
+    out.push("  \"skipped_sessions\": ${report.skipped},\n")
+    if report.rows.is_empty() {
+        out.push("  \"rows\": []\n}\n")
+        return out
+    }
+    out.push("  \"rows\": [\n")
+    for i in 0..report.rows.len() {
+        let row = report.rows[i]
+        let u = row.usage
+        out.push("    {\n      \"key\": ${quoted(row.key)},\n      \"sessions\": ${row.sessions},\n")
+        out.push("      \"input\": ${u.input},\n      \"cached\": ${u.cached},\n      \"output\": ${u.output},\n")
+        out.push("      \"reasoning\": ${u.reasoning},\n      \"total\": ${u.total}\n    }")
+        out.push(if i + 1 < report.rows.len() { ",\n" } else { "\n" })
+    }
+    out.push("  ]\n}\n")
+    out
+}

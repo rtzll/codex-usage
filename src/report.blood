@@ -1,0 +1,70 @@
+namespace codex_usage
+
+pub struct Row {
+    pub key: str,
+    pub sessions: u64 = 0,
+    pub usage: Usage = Usage {},
+}
+
+pub struct Report {
+    pub rows: Vec<Row> = [],
+    pub sessions: u64 = 0,
+    pub skipped: u64 = 0,
+    pub total: Usage = Usage {},
+}
+
+pub fn bucket_key(at: i64, by: Bucket) -> str {
+    match by {
+        .None => "total",
+        .Day => std.time.format_date(date_of(at)),
+        .Month => std.time.format_date(date_of(at))[..7].clone(),
+    }
+}
+
+priv fn within(at: i64, range: Range) -> bool {
+    let after = if range.since is .Some(since) { at >= since } else { true }
+    let ahead = if range.until is .Some(until) { at <= until } else { true }
+    after && ahead
+}
+
+/// Adds up `rollouts` in the order given. When a thread appears twice, its first file wins.
+pub fn summarize(rollouts: Vec<Rollout>, range: Range, by: Bucket) -> Report {
+    let report = Report {}
+    let rows: Map<str, Row> = Map.new()
+    let members: Set<str> = Set.new()
+    let threads: Set<str> = Set.new()
+    let discovered: Set<str> = Set.new()
+    let active: Set<str> = Set.new()
+    let included: Set<str> = Set.new()
+
+    for i in 0..rollouts.len() {
+        let rollout = rollouts[i]
+        // Subagent files start with a copy of their parent's token history.
+        if rollout.root != rollout.thread { continue }
+        if !rollout.thread.is_empty() && !threads.insert(rollout.thread.clone()) { continue }
+        let session = if rollout.root.is_empty() { "file $i" } else { rollout.root.clone() }
+        discovered.insert(session.clone())
+        if rollout.events.is_empty() { continue }
+        active.insert(session.clone())
+
+        for event in rollout.events {
+            if !within(event.at, range) { continue }
+            included.insert(session.clone())
+            let key = bucket_key(event.at, by)
+            let row = rows.remove(key) ?? Row { key: key.clone() }
+            if members.insert("$key $session") { row.sessions += 1 }
+            row.usage.add(event.usage)
+            report.total.add(event.usage)
+            rows.insert(move key, move row)
+        }
+    }
+
+    report.sessions = included.len()
+    for session in discovered.items_view() {
+        if !active.contains(session) { report.skipped += 1 }
+    }
+    if rows.len() == 0 && by == .None { rows.insert("total", Row { key: "total" }) }
+    for (_, row) in move rows.into_entries() { report.rows.push(move row) }
+    report.rows.sort_by { (a: Row, b: Row) -> Ordering => a.key.cmp(b.key) }
+    report
+}

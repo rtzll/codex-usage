@@ -1,0 +1,102 @@
+namespace codex_usage
+
+priv const HELP: str = """
+usage: codex-usage [--since DATE] [--until DATE] [--past N(D|W|M|Y)]
+                   [--by none|day|month] [--json] [--root PATH]
+
+Summarize Codex token usage from local session files.
+
+  --since YYYY-MM-DD    first day to include (UTC)
+  --until YYYY-MM-DD    last day to include (UTC)
+  --past 14D            rolling range ending now: days, weeks, months or years
+  --by none|day|month   group the output (default: none)
+  --json                machine-readable output
+  --root PATH           Codex data folder (default: ~/.codex)
+
+"""
+
+priv fn usage_error(why: str) -> Problem { Problem { why: "codex-usage: error: $why", code: 2 } }
+
+/// `.None` means the user asked for help.
+pub fn parse_args(args: Vec<str>) -> Option<Options> fails { Problem } {
+    let options = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i].clone()
+        let inline_value: Option<str> = .None
+        if name.starts_with("--") {
+            let equals = std.bytes.find(name, 0, name.len(), "=")
+            if equals < name.len() {
+                inline_value = .Some(name[equals + 1..].clone())
+                name = name[..equals].clone()
+            }
+        }
+        i += 1
+        match name {
+            "-h" | "--help" => return .None,
+            "--json" => {
+                if inline_value.is_some() { fail usage_error("--json takes no value") }
+                options.json = true
+                continue
+            },
+            "--since" | "--until" | "--past" | "--by" | "--root" => {},
+            _ => fail usage_error("unrecognized argument: $name"),
+        }
+        let value = if move inline_value is .Some(v) {
+            v
+        } else if i < args.len() && !args[i].starts_with("--") {
+            i += 1
+            args[i - 1].clone()
+        } else {
+            fail usage_error("$name expects a value")
+        }
+        match name {
+            "--since" => options.since = .Some(move value),
+            "--until" => options.until = .Some(move value),
+            "--past" => options.past = .Some(move value),
+            "--root" => options.root = move value,
+            _ => options.by = match value {
+                "none" => .None,
+                "day" => .Day,
+                "month" => .Month,
+                _ => fail usage_error("--by expects none, day or month, not '$value'"),
+            },
+        }
+    }
+    .Some(options)
+}
+
+priv fn expand(root: str) -> str needs { std.sys.Env } {
+    if root != "~" && !root.starts_with("~/") { return root.clone() }
+    let home = std.sys.Env.var("HOME") ?? "~"
+    if root == "~" { home } else { std.path.join(home, root[2..].clone()) }
+}
+
+/// Reads every file, several at once. A file that vanishes or can't be read counts as empty.
+pub fn read_all(paths: Vec<str>) -> Vec<Rollout> needs { std.sys.Fs, std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(paths, 1) { path =>
+        read_rollout(path) catch { std.sys.IoError { .. } => Rollout {} }
+    }
+}
+
+priv fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let .Some(options) = parse_args(std.os.args())? else {
+        std.sys.Stdio.write_out(HELP)?
+        return
+    }
+    let now = std.sys.Clock.wall().ns
+    let range = resolve(options, now)?
+    let root = expand(options.root)
+    let report = summarize(read_all(discover(root, range, now)?), range, options.by)
+    let text = if options.json { render_json(report, options, range, root) } else { render_text(report, range, options.by) }
+    std.sys.Stdio.write_out(text)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        try { run()?; 0 } catch {
+            Problem { why, code } => { std.sys.Stdio.eprintln(why); code },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("codex-usage: $path: ${kind.message()}"); 1 },
+        }
+    }
+}

@@ -1,0 +1,51 @@
+namespace codex_usage
+
+priv const LOOKBACK_DAYS: i64 = 7
+
+/// Session files that could hold usage in `range`, active sessions before archived ones.
+pub fn discover(root: str, range: Range, now: i64) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let paths: Vec<str> = []
+    let found = false
+    for name in ["sessions", "archived_sessions"] {
+        let folder = std.path.join(root, name)
+        if !(std.sys.Fs.exists(folder) ?? false) { continue }
+        found = true
+        let here: Vec<str> = []
+        collect(folder, range, now, mut here)
+        here.sort()
+        paths.append_move(move here)
+    }
+    if !found { fail Problem { why: "sessions directory not found: ${std.path.join(root, "sessions")}" } }
+    paths
+}
+
+// Codex moves files while we look, so a folder or file that has gone is simply skipped.
+priv fn collect(folder: str, range: Range, now: i64, mut paths: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        let path = std.path.join(folder, entry.name)
+        match entry.kind {
+            .Dir => collect(path, range, now, mut paths),
+            .File => if entry.name.ends_with(".jsonl") && relevant(path, entry.name, range, now) { paths.push(move path) },
+            _ => {},
+        }
+    }
+}
+
+/// A session is worth reading if it started in the range or was written to since.
+priv fn relevant(path: str, name: str, range: Range, now: i64) -> bool needs { std.sys.Fs } {
+    let .Some(since) = range.since else { return true }
+    if started(name) is .Some(day) {
+        let until = range.until ?? now
+        if day >= since - LOOKBACK_DAYS * DAY_NS - DAY_NS && day <= until { return true }
+    }
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    stat.modified.ns >= since
+}
+
+/// The date in `rollout-2026-12-24T22-03-52-<id>.jsonl`.
+priv fn started(name: str) -> Option<i64> {
+    if !name.starts_with("rollout-") || name.len() < 18 || !std.bytes.is_ascii(name) { return .None }
+    let date = std.time.parse_date(name[8..18]) catch { std.Malformed { .. } => return .None }
+    .Some(midnight(date))
+}

@@ -1,0 +1,81 @@
+namespace codex_usage
+
+priv fn at(text: str) -> i64 fails { std.Malformed } { std.time.parse_rfc3339(text)?.ns }
+
+priv fn used(when: str, total: u64) -> Event fails { std.Malformed } {
+    Event { at: at(when)?, usage: Usage { input: total - 1, cached: 1, output: 1, reasoning: 0, total } }
+}
+
+priv fn sample() -> Vec<Rollout> fails { std.Malformed } {
+    [
+        Rollout { thread: "a", root: "a", events: [used("2026-12-26T23:59:50Z", 1000)?, used("2026-12-27T00:00:00Z", 200)?] },
+        Rollout { thread: "sub", root: "a", events: [used("2026-12-27T08:00:00Z", 50)?] },
+        Rollout { thread: "a", root: "a", events: [used("2026-12-27T00:00:00Z", 999)?] },
+        Rollout { thread: "quiet", root: "quiet" },
+    ]
+}
+
+test "usage is grouped by when it happened" {
+    let report = summarize(sample()?, Range {}, .Day)
+    assert report.rows.len() == 2
+    assert report.rows[0].key == "2026-12-26" && report.rows[0].usage.total == 1000
+    assert report.rows[1].usage.total == 200
+    assert report.rows[1].sessions == 1 && report.sessions == 1
+    assert report.skipped == 1
+    assert report.total.total == 1200
+}
+
+test "until includes the whole last day" {
+    let now = at("2026-12-28T12:00:00Z")?
+    let range = resolve(Options { until: .Some("2026-12-26") }, now)?
+    assert summarize(sample()?, range, .None).total.total == 1000
+}
+
+test "relative ranges follow the calendar" {
+    let now = at("2026-03-31T12:30:00Z")?
+    assert iso(before(now, "14d")?) == "2026-03-17T12:30:00+00:00"
+    assert iso(before(now, "2W")?) == "2026-03-17T12:30:00+00:00"
+    assert iso(before(now, "1M")?) == "2026-02-28T12:30:00+00:00"
+    assert iso(before(now, "1Y")?) == "2025-03-31T12:30:00+00:00"
+    assert iso(1_500_000_000) == "1970-01-01T00:00:01.500000+00:00"
+    for bad in ["", "D", "0D", "-1D", "1", "1Q", "99999999999999999999D", "é"] { assert (try before(now, bad)) is .Err(_) }
+}
+
+test "bad ranges and arguments are refused" {
+    assert (try resolve(Options { past: .Some("1D"), since: .Some("2026-01-01") }, 0)) is .Err(_)
+    assert (try resolve(Options { since: .Some("2026-02-30") }, 0)) is .Err(_)
+    assert (try resolve(Options { since: .Some("2026-02-02"), until: .Some("2026-02-01") }, 0)) is .Err(_)
+    assert (try parse_args(["--by", "week"])) is .Err(_)
+    assert (try parse_args(["--since"])) is .Err(_)
+    assert (try parse_args(["--nope"])) is .Err(_)
+    assert parse_args(["--json", "--by=month", "--past", "7D"])? == .Some(Options { json: true, by: .Month, past: .Some("7D") })
+}
+
+test "text output" {
+    let report = summarize(sample()?, Range {}, .Day)
+    assert render_text(report, Range {}, .Day) == """
+Codex usage
+Range: all time
+Sessions: 1 included, 1 skipped
+
+day         sessions  input  cached  output  reasoning  total
+----------  --------  -----  ------  ------  ---------  -----
+2026-12-26         1    999       1       1          0  1,000
+2026-12-27         1    199       1       1          0    200
+==========  ========  =====  ======  ======  =========  =====
+total              1  1,198       2       2          0  1,200
+
+"""
+}
+
+test "json output parses" {
+    let options = Options { by: .Day }
+    let text = render_json(summarize(sample()?, Range {}, .Day), options, Range {}, "/a \"quoted\" path")
+    let doc = std.json.Cursor.new(text)
+    assert doc.field("root")?.as_str()? == "/a \"quoted\" path"
+    assert doc.field("rows")?.index(1)?.field("total")?.as_u64()? == 200
+    let empty = render_json(Report {}, options, Range {}, "/")
+    assert empty.contains("\"rows\": []")
+    let blank = std.json.Cursor.new(empty)
+    blank.skip_value()?
+}

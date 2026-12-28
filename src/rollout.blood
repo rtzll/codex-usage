@@ -1,0 +1,134 @@
+namespace codex_usage
+
+/// Everything the report needs from one session file.
+pub struct Rollout {
+    pub thread: str = "",
+    pub root: str = "",
+    pub events: Vec<Event> = [],
+}
+
+/// Reads rollout lines in order. Feed it any number of complete lines at a time.
+pub struct Scanner {
+    pub found: Rollout = Rollout {},
+    priv doc: std.json.Doc,
+    priv before: Option<Usage> = .None,
+}
+
+pub fn Scanner.new() -> Scanner { Scanner { doc: std.json.Doc.new() } }
+
+priv fn text(node: Option<std.json.DocNode>) -> str {
+    if node is .Some(n) { n.as_str() ?? "" } else { "" }
+}
+
+priv fn first_text(node: std.json.DocNode, keys: [str]) -> str {
+    for key in keys {
+        let value = text(node.get(key))
+        if !value.is_empty() { return value }
+    }
+    ""
+}
+
+/// Session files are not an official format, so anything that isn't a positive number counts as 0.
+priv fn counter(node: std.json.DocNode, key: str) -> u64 {
+    if node.get(key) is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+}
+
+priv fn usage(node: std.json.DocNode) -> Usage {
+    Usage {
+        input: counter(node, "input_tokens"),
+        cached: counter(node, "cached_input_tokens"),
+        output: counter(node, "output_tokens"),
+        reasoning: counter(node, "reasoning_output_tokens"),
+        total: counter(node, "total_tokens"),
+    }
+}
+
+priv fn object(node: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { node } {
+    let child = node.get(key)?
+    if child.is_object() { .Some(child) } else { .None }
+}
+
+priv fn Scanner.identify(mut s: Scanner, line: [u8]) {
+    std.json.Doc.parse_bytes_into(mut s.doc, line) catch { std.json.Bad { .. } => return }
+    let root = s.doc.root()
+    if text(root.get("type")) != "session_meta" { return }
+    let .Some(meta) = object(root, "payload") else { return }
+    let thread = first_text(meta, ["id", "thread_id", "session_id"])
+    let session = first_text(meta, ["session_id", "root_session_id", "id"])
+    s.found.thread = move thread
+    s.found.root = move session
+}
+
+priv fn Scanner.count(mut s: Scanner, line: [u8]) {
+    std.json.Doc.parse_bytes_into(mut s.doc, line) catch { std.json.Bad { .. } => return }
+    let root = s.doc.root()
+    if text(root.get("type")) != "event_msg" { return }
+    let .Some(payload) = object(root, "payload") else { return }
+    if text(payload.get("type")) != "token_count" { return }
+    let stamp = std.time.parse_rfc3339(text(root.get("timestamp"))) catch { std.Malformed { .. } => return }
+    let .Some(info) = object(payload, "info") else { return }
+    let used = if object(info, "total_token_usage") is .Some(node) {
+        let now = usage(node)
+        let delta = if s.before is .Some(before) { now.since(before) } else { now }
+        s.before = .Some(now)
+        delta
+    } else if object(info, "last_token_usage") is .Some(node) {
+        usage(node)
+    } else {
+        return
+    }
+    if !used.is_zero() { s.found.events.push(Event { at: stamp.ns, usage: used.clamped() }) }
+}
+
+priv fn has(data: [u8], needle: [u8]) -> bool {
+    std.bytes.find(data, 0, data.len(), needle) < data.len()
+}
+
+/// Scans complete lines. Only lines that mention a marker are parsed: nearly all of a session file
+/// is conversation, which never needs decoding.
+pub fn Scanner.feed(mut s: Scanner, lines: [u8]) {
+    let at: u64 = 0
+    while s.found.thread.is_empty() && at < lines.len() {
+        let start = at
+        let end = std.bytes.next_line(lines, mut at)
+        let line = lines[start..end]
+        if has(line, "\"session_meta\"") { s.identify(line) }
+        if has(line, "\"token_count\"") { s.count(line) }
+    }
+    while at < lines.len() {
+        let hit = std.bytes.find(lines, at, lines.len(), "\"token_count\"")
+        if hit == lines.len() { return }
+        let start = if std.bytes.rfind_byte(lines[at..hit], '\n') is .Some(newline) { at + newline + 1 } else { at }
+        at = hit
+        let end = std.bytes.next_line(lines, mut at)
+        s.count(lines[start..end])
+    }
+}
+
+pub const CHUNK: u64 = 1_048_576
+
+/// Reads a session file a chunk at a time, so memory follows the longest line, not the file.
+pub fn read_rollout(path: str) -> Rollout needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let scanner = Scanner.new()
+    let held = std.bytes.Bytes.with_capacity(2 * CHUNK)
+    let offset: u64 = 0
+    while true {
+        let old = held.len()
+        let got = std.sys.Fs.read_at(fd, offset, CHUNK, mut held)?
+        offset += got
+        // The writer may still be on the last line, so it only counts if it parses.
+        if got == 0 {
+            scanner.feed(held)
+            break
+        }
+        if std.bytes.rfind_byte(held.view_range(old, held.len()), '\n') is .Some(newline) {
+            let end = old + newline + 1
+            scanner.feed(held.view_range(0, end))
+            held.consume(end)
+        }
+    }
+    let Scanner { found, .. } = move scanner
+    found
+}
