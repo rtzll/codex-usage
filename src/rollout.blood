@@ -3,15 +3,27 @@ namespace codex_usage
 /// Everything the report needs from one session file.
 pub struct Rollout {
     pub thread: str = "",
+    /// The session a thread belongs to. Subagents share it with the thread that started them.
     pub root: str = "",
+    pub subagent: bool = false,
+    pub unreadable: bool = false,
     pub events: Vec<Event> = [],
 }
+
+/// Where a file's numbers come from.
+///
+/// Codex writes a running total after each response (`token_count`). Since September 2026 it also
+/// writes one `token_usage_record` per response, just before that total. Records say exactly what
+/// was used, so from the first one on, totals are ignored.
+@derive(Copy)
+priv enum Source { Nothing, Total { last: Usage }, Records }
 
 /// Reads rollout lines in order. Feed it any number of complete lines at a time.
 pub struct Scanner {
     pub found: Rollout = Rollout {},
+    priv created: Option<i64> = .None,
     priv doc: std.json.Doc,
-    priv before: Option<Usage> = .None,
+    priv source: Source = .Nothing,
 }
 
 pub fn Scanner.new() -> Scanner { Scanner { doc: std.json.Doc.new() } }
@@ -48,6 +60,11 @@ priv fn object(node: std.json.DocNode, key: str) -> Option<std.json.DocNode> fro
     if child.is_object() { .Some(child) } else { .None }
 }
 
+priv fn time_of(root: std.json.DocNode) -> Option<i64> {
+    let stamp = std.time.parse_rfc3339(text(root.get("timestamp"))) catch { std.Malformed { .. } => return .None }
+    .Some(stamp.ns)
+}
+
 priv fn Scanner.identify(mut s: Scanner, line: [u8]) {
     std.json.Doc.parse_bytes_into(mut s.doc, line) catch { std.json.Bad { .. } => return }
     let root = s.doc.root()
@@ -55,33 +72,65 @@ priv fn Scanner.identify(mut s: Scanner, line: [u8]) {
     let .Some(meta) = object(root, "payload") else { return }
     let thread = first_text(meta, ["id", "thread_id", "session_id"])
     let session = first_text(meta, ["session_id", "root_session_id", "id"])
+    let spawned = if object(meta, "source") is .Some(source) { source.get("subagent").is_some() } else { false }
+    let created = time_of(root)
+    s.found.subagent = spawned || session != thread
     s.found.thread = move thread
     s.found.root = move session
+    s.created = created
 }
+
+/// Forks and subagents start with a replay of their parent's totals, written as the file is
+/// created. No model answers within a second, so anything that early is history.
+pub const REPLAY_NS: i64 = 1_000_000_000
 
 priv fn Scanner.count(mut s: Scanner, line: [u8]) {
     std.json.Doc.parse_bytes_into(mut s.doc, line) catch { std.json.Bad { .. } => return }
     let root = s.doc.root()
-    if text(root.get("type")) != "event_msg" { return }
     let .Some(payload) = object(root, "payload") else { return }
-    if text(payload.get("type")) != "token_count" { return }
-    let stamp = std.time.parse_rfc3339(text(root.get("timestamp"))) catch { std.Malformed { .. } => return }
-    let .Some(info) = object(payload, "info") else { return }
-    let used = if object(info, "total_token_usage") is .Some(node) {
-        let now = usage(node)
-        let delta = if s.before is .Some(before) { now.since(before) } else { now }
-        s.before = .Some(now)
-        delta
-    } else if object(info, "last_token_usage") is .Some(node) {
-        usage(node)
+    let .Some(at) = time_of(root) else { return }
+    let kind = text(root.get("type"))
+    let used = if kind == "token_usage_record" {
+        if text(payload.get("thread_id")) != s.found.thread { return }
+        let .Some(node) = object(payload, "usage") else { return }
+        let exact = usage(node)
+        s.source = .Records
+        exact
+    } else if kind == "event_msg" && text(payload.get("type")) == "token_count" {
+        let .Some(info) = object(payload, "info") else { return }
+        let last: Option<Usage> = if object(info, "last_token_usage") is .Some(node) { .Some(usage(node)) } else { .None }
+        let total: Option<Usage> = if object(info, "total_token_usage") is .Some(node) { .Some(usage(node)) } else { .None }
+        let replayed = if s.created is .Some(created) { at <= created + REPLAY_NS } else { false }
+        s.advance(total, last, replayed)
     } else {
         return
     }
-    if !used.is_zero() { s.found.events.push(Event { at: stamp.ns, usage: used.clamped() }) }
+    if !used.is_zero() { s.found.events.push(Event { at, usage: used.clamped() }) }
+}
+
+/// Usage added by one `token_count`, given what came before it.
+priv fn Scanner.advance(mut s: Scanner, total: Option<Usage>, last: Option<Usage>, replayed: bool) -> Usage {
+    if s.source is .Records { return Usage {} }
+    let .Some(now) = total else { return if replayed { Usage {} } else { last ?? Usage {} } }
+    let used = match s.source {
+        _ if replayed => Usage {},
+        // A total that starts above its last response continues from a file we aren't reading.
+        .Nothing => last ?? now,
+        // A lower total is a restarted counter.
+        .Total { last: before } if now.total < before.total => if last == .Some(now) { now } else { Usage {} },
+        .Total { last: before } => now.since(before),
+        .Records => Usage {},
+    }
+    s.source = .Total { last: now }
+    used
 }
 
 priv fn has(data: [u8], needle: [u8]) -> bool {
     std.bytes.find(data, 0, data.len(), needle) < data.len()
+}
+
+priv fn mentions_usage(line: [u8]) -> bool {
+    has(line, "\"token_count\"") || has(line, "\"token_usage_record\"")
 }
 
 /// Scans complete lines. Only lines that mention a marker are parsed: nearly all of a session file
@@ -93,42 +142,15 @@ pub fn Scanner.feed(mut s: Scanner, lines: [u8]) {
         let end = std.bytes.next_line(lines, mut at)
         let line = lines[start..end]
         if has(line, "\"session_meta\"") { s.identify(line) }
-        if has(line, "\"token_count\"") { s.count(line) }
+        if mentions_usage(line) { s.count(line) }
     }
     while at < lines.len() {
-        let hit = std.bytes.find(lines, at, lines.len(), "\"token_count\"")
+        let hit = std.bytes.find(lines, at, lines.len(), "\"token_")
         if hit == lines.len() { return }
         let start = if std.bytes.rfind_byte(lines[at..hit], '\n') is .Some(newline) { at + newline + 1 } else { at }
         at = hit
         let end = std.bytes.next_line(lines, mut at)
-        s.count(lines[start..end])
+        let line = lines[start..end]
+        if mentions_usage(line) { s.count(line) }
     }
-}
-
-pub const CHUNK: u64 = 1_048_576
-
-/// Reads a session file a chunk at a time, so memory follows the longest line, not the file.
-pub fn read_rollout(path: str) -> Rollout needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let scanner = Scanner.new()
-    let held = std.bytes.Bytes.with_capacity(2 * CHUNK)
-    let offset: u64 = 0
-    while true {
-        let old = held.len()
-        let got = std.sys.Fs.read_at(fd, offset, CHUNK, mut held)?
-        offset += got
-        // The writer may still be on the last line, so it only counts if it parses.
-        if got == 0 {
-            scanner.feed(held)
-            break
-        }
-        if std.bytes.rfind_byte(held.view_range(old, held.len()), '\n') is .Some(newline) {
-            let end = old + newline + 1
-            scanner.feed(held.view_range(0, end))
-            held.consume(end)
-        }
-    }
-    let Scanner { found, .. } = move scanner
-    found
 }

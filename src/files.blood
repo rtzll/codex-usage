@@ -1,0 +1,79 @@
+namespace codex_usage
+
+pub const CHUNK: u64 = 1_048_576
+
+/// Feeds the complete lines in `tail` + `chunk` and keeps the rest in `tail`, so memory follows the
+/// longest line, not the file.
+priv fn feed_chunk(mut scanner: Scanner, mut tail: std.bytes.Bytes, chunk: [u8]) {
+    let .Some(newline) = std.bytes.rfind_byte(chunk, '\n') else {
+        tail.push_bytes(chunk)
+        return
+    }
+    let from: u64 = 0
+    if !tail.is_empty() {
+        from = std.bytes.find_byte(chunk, 0, chunk.len(), '\n') + 1
+        tail.push_bytes(chunk[..from])
+        scanner.feed(tail)
+        tail.clear()
+    }
+    scanner.feed(chunk[from..newline + 1])
+    tail.push_bytes(chunk[newline + 1..])
+}
+
+/// Reads a `.jsonl` session file, or the `.jsonl.zst` Codex turns it into after a quiet week.
+pub fn read_rollout(path: str) -> Rollout
+    needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let scanner = Scanner.new()
+    let tail = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(CHUNK)
+    let packed = path.ends_with(".zst")
+    let options = std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: 134_217_728 }
+    let decoder = std.compress.zstd.Decoder.with_options(options)
+    let offset: u64 = 0
+    while true {
+        chunk.clear()
+        let got = std.sys.Fs.read_at(fd, offset, CHUNK, mut chunk)?
+        if got == 0 { break }
+        offset += got
+        if !packed {
+            feed_chunk(mut scanner, mut tail, chunk)
+            continue
+        }
+        let at: u64 = 0
+        while true {
+            let taken = decoder.step(chunk.view_range(at, chunk.len()))?
+            at += taken
+            let ready = decoder.pending(0).len()
+            if ready > 0 {
+                feed_chunk(mut scanner, mut tail, decoder.pending(0))
+                decoder.consume_pending(ready)?
+            } else if taken == 0 || at == chunk.len() {
+                break
+            }
+        }
+    }
+    if packed {
+        let rest: Vec<u8> = []
+        decoder.finish_reuse(mut rest)?
+        feed_chunk(mut scanner, mut tail, rest)
+    }
+    // Codex may still be writing the last line, so it only counts if it parses.
+    scanner.feed(tail)
+    let Scanner { found, .. } = move scanner
+    found
+}
+
+/// The same session before or after Codex compresses it.
+priv fn twin(path: str) -> str {
+    if path.ends_with(".zst") { path[..path.len() - 4].clone() } else { "$path.zst" }
+}
+
+/// Reads every file, several at once.
+pub fn read_all(paths: Vec<str>) -> Vec<Rollout> needs { std.sys.Fs, std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(paths, 1) { path =>
+        // Compression can swap the file between listing and opening it.
+        read_rollout(path) ?? read_rollout(twin(path)) ?? Rollout { unreadable: true }
+    }
+}

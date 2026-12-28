@@ -13,6 +13,10 @@ priv fn count(at: str, total: str, last: str) -> str {
     "{\"timestamp\":\"$at\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":$total,\"last_token_usage\":$last}}}\n"
 }
 
+priv fn record(at: str, thread: str, usage: str) -> str {
+    "{\"timestamp\":\"$at\",\"type\":\"token_usage_record\",\"payload\":{\"thread_id\":\"$thread\",\"usage\":$usage}}\n"
+}
+
 priv fn scan(lines: Vec<str>) -> Rollout {
     let scanner = Scanner.new()
     scanner.feed(std.text.join(lines, ""))
@@ -23,6 +27,7 @@ priv fn scan(lines: Vec<str>) -> Rollout {
 priv fn totals(rollout: Rollout) -> Vec<u64> { [event.usage.total for event in rollout.events] }
 
 priv const START: str = "2026-07-01T10:00:00.000Z"
+priv const REPLAY: str = "2026-07-01T10:00:00.120Z"
 
 test "running totals become what each response used" {
     let found = scan([
@@ -32,6 +37,50 @@ test "running totals become what each response used" {
         count("2026-07-01T10:00:20Z", tokens(250, 30), tokens(150, 20)),
     ])
     assert totals(found) == [110, 170]
+    assert !found.subagent
+}
+
+test "a restarted counter keeps counting" {
+    let found = scan([
+        meta("a", "a", "\"cli\"", START),
+        count("2026-07-01T10:00:09Z", tokens(100, 10), tokens(100, 10)),
+        count("2026-07-01T10:00:20Z", tokens(40, 5), tokens(40, 5)),
+    ])
+    assert totals(found) == [110, 45]
+}
+
+test "a fork doesn't count its parent again" {
+    // Since October a fork's first total already includes the parent.
+    let found = scan([
+        meta("b", "b", "\"vscode\"", START),
+        count("2026-07-01T10:00:30Z", tokens(5100, 60), tokens(100, 10)),
+        count("2026-07-01T10:00:40Z", tokens(5300, 90), tokens(200, 30)),
+    ])
+    assert totals(found) == [110, 230]
+}
+
+test "history replayed into a subagent isn't its own usage" {
+    let found = scan([
+        meta("child", "parent", "{\"subagent\":{\"thread_spawn\":{}}}", START),
+        meta("parent", "parent", "\"cli\"", START),
+        count(REPLAY, tokens(1000, 10), tokens(1000, 10)),
+        count(REPLAY, tokens(3000, 30), tokens(2000, 20)),
+        count("2026-07-01T10:00:08Z", tokens(3400, 35), tokens(400, 5)),
+    ])
+    assert totals(found) == [405]
+    assert found.subagent && found.thread == "child" && found.root == "parent"
+}
+
+test "records replace running totals" {
+    let found = scan([
+        meta("a", "a", "\"cli\"", START),
+        count("2026-07-01T10:00:09Z", tokens(100, 10), tokens(100, 10)),
+        record("2026-07-01T10:00:20Z", "a", tokens(70, 7)),
+        count("2026-07-01T10:00:20Z", tokens(170, 17), tokens(70, 7)),
+        record("2026-07-01T10:00:30Z", "someone else", tokens(9000, 9)),
+        record("2026-07-01T10:00:40Z", "a", tokens(80, 8)),
+    ])
+    assert totals(found) == [110, 77, 88]
 }
 
 test "noise is skipped" {
@@ -39,33 +88,57 @@ test "noise is skipped" {
         meta("a", "a", "\"cli\"", START),
         "{\"type\":\"response_item\",\"payload\":{\"text\":\"\\\"token_count\\\" in a chat\"}}\n",
         "{\"timestamp\":\"$START\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":null}}\n",
+        "{\"timestamp\":\"nope\",\"type\":\"token_usage_record\",\"payload\":{\"thread_id\":\"a\",\"usage\":${tokens(1, 1)}}}\n",
         "not json \"token_count\"\n",
-        count("2026-07-01T10:00:20Z", tokens(70, 7), tokens(70, 7)),
-        "{\"timestamp\":\"2026-07-01T10:00:21Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"in",
+        record("2026-07-01T10:00:20Z", "a", tokens(70, 7)),
+        "{\"timestamp\":\"2026-07-01T10:00:21Z\",\"type\":\"token_usage_record\",\"payl",
     ])
     assert totals(found) == [77]
 }
 
-test "lines can be longer than a chunk" {
+priv fn session(words: u64) -> str {
+    // Long filler lines make the content cross chunk and block borders.
+    let filler = "{\"type\":\"response_item\",\"payload\":{\"text\":\"${"blood ".repeat(words)}\"}}\n"
+    let out = meta("a", "a", "\"cli\"", START)
+    for i in 0..8 {
+        out.push(filler)
+        out.push(record("2026-07-01T10:00:2${i}Z", "a", tokens(70 + i, 7)))
+    }
+    out
+}
+
+test "compressed and plain files read the same" {
     provide { std.sys.MemFs } {
-        let text = meta("a", "a", "\"cli\"", START)
-        for i in 1..5u64 {
-            text.push("{\"type\":\"response_item\",\"payload\":{\"text\":\"${"blood ".repeat(200_000)}\"}}\n")
-            text.push(count("2026-07-01T10:00:2${i}Z", tokens(100 * i, i), tokens(100, 1)))
-        }
-        std.sys.Fs.write("/a.jsonl", std.bytes.of_str(text))?
-        assert totals(read_rollout("/a.jsonl")?) == [101, 101, 101, 101]
+        let plain = std.bytes.of_str(session(60_000))
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.Fs.write("/s/a.jsonl.zst", std.compress.zstd.compress(plain))?
+        std.sys.Fs.write("/s/b.jsonl", plain)?
+        let packed = totals(read_rollout("/s/a.jsonl.zst")?)
+        assert packed.len() == 8
+        assert packed == totals(read_rollout("/s/b.jsonl")?)
     }
 }
 
-test "session files are discovered, active ones first" {
+test "a damaged file is reported, a moved one is found" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let packed = std.compress.zstd.compress(std.bytes.of_str(session(20)))
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.Fs.write("/s/moved.jsonl.zst", packed)?
+        std.sys.Fs.write("/s/cut.jsonl.zst", packed.view_of()[..packed.len() / 2].to_vec())?
+        let found = read_all(["/s/moved.jsonl", "/s/cut.jsonl.zst"])
+        assert found[0].events.len() == 8 && !found[0].unreadable
+        assert found[1].unreadable
+    }
+}
+
+test "both kinds of session file are discovered, active ones first" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/r/sessions/2026/07/01")?
         std.sys.Fs.make_dir_all("/r/archived_sessions")?
-        for name in ["archived_sessions/z.jsonl", "sessions/2026/07/01/b.jsonl", "sessions/2026/07/01/a.jsonl", "sessions/old.json"] {
+        for name in ["archived_sessions/z.jsonl", "sessions/2026/07/01/b.jsonl.zst", "sessions/2026/07/01/a.jsonl", "sessions/old.json"] {
             std.sys.Fs.write("/r/$name", [])?
         }
-        assert discover("/r", Range {}, 0)? == ["/r/sessions/2026/07/01/a.jsonl", "/r/sessions/2026/07/01/b.jsonl", "/r/archived_sessions/z.jsonl"]
-        assert (try discover("/nowhere", Range {}, 0)) is .Err(_)
+        assert discover("/r", Range {})? == ["/r/sessions/2026/07/01/a.jsonl", "/r/sessions/2026/07/01/b.jsonl.zst", "/r/archived_sessions/z.jsonl"]
+        assert (try discover("/nowhere", Range {})) is .Err(_)
     }
 }

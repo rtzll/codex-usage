@@ -8,10 +8,11 @@ priv fn used(when: str, total: u64) -> Event fails { std.Malformed } {
 
 priv fn sample() -> Vec<Rollout> fails { std.Malformed } {
     [
-        Rollout { thread: "a", root: "a", events: [used("2026-12-26T23:59:50Z", 1000)?, used("2026-12-27T00:00:00Z", 200)?] },
-        Rollout { thread: "sub", root: "a", events: [used("2026-12-27T08:00:00Z", 50)?] },
+        Rollout { thread: "a", root: "a", events: [used("2026-12-26T23:59:59.900Z", 1000)?, used("2026-12-27T00:00:00Z", 200)?] },
+        Rollout { thread: "sub", root: "a", subagent: true, events: [used("2026-12-27T08:00:00Z", 50)?] },
         Rollout { thread: "a", root: "a", events: [used("2026-12-27T00:00:00Z", 999)?] },
         Rollout { thread: "quiet", root: "quiet" },
+        Rollout { unreadable: true },
     ]
 }
 
@@ -19,10 +20,11 @@ test "usage is grouped by when it happened" {
     let report = summarize(sample()?, Range {}, .Day)
     assert report.rows.len() == 2
     assert report.rows[0].key == "2026-12-26" && report.rows[0].usage.total == 1000
-    assert report.rows[1].usage.total == 200
+    assert report.rows[1].usage.total == 250 && report.rows[1].subagents == 50
+    // The subagent belongs to its parent's session.
     assert report.rows[1].sessions == 1 && report.sessions == 1
-    assert report.skipped == 1
-    assert report.total.total == 1200
+    assert report.skipped == 1 && report.unreadable == 1
+    assert report.total.total == 1250 && report.subagents == 50
 }
 
 test "until includes the whole last day" {
@@ -58,12 +60,12 @@ Codex usage
 Range: all time
 Sessions: 1 included, 1 skipped
 
-day         sessions  input  cached  output  reasoning  total
-----------  --------  -----  ------  ------  ---------  -----
-2026-12-26         1    999       1       1          0  1,000
-2026-12-27         1    199       1       1          0    200
-==========  ========  =====  ======  ======  =========  =====
-total              1  1,198       2       2          0  1,200
+day         sessions  input  cached  output  reasoning  total  subagents
+----------  --------  -----  ------  ------  ---------  -----  ---------
+2026-12-26         1    999       1       1          0  1,000          0
+2026-12-27         1    248       2       2          0    250         50
+==========  ========  =====  ======  ======  =========  =====  =========
+total              1  1,247       3       3          0  1,250         50
 
 """
 }
@@ -73,7 +75,7 @@ test "json output parses" {
     let text = render_json(summarize(sample()?, Range {}, .Day), options, Range {}, "/a \"quoted\" path")
     let doc = std.json.Cursor.new(text)
     assert doc.field("root")?.as_str()? == "/a \"quoted\" path"
-    assert doc.field("rows")?.index(1)?.field("total")?.as_u64()? == 200
+    assert doc.field("rows")?.index(1)?.field("subagents")?.as_u64()? == 50
     let empty = render_json(Report {}, options, Range {}, "/")
     assert empty.contains("\"rows\": []")
     let blank = std.json.Cursor.new(empty)

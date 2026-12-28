@@ -24,7 +24,7 @@ pub fn pad_right(text: str, width: u64) -> str {
 
 priv fn cells(row: Row) -> Vec<str> {
     let u = row.usage
-    [row.key.clone(), grouped(row.sessions), grouped(u.input), grouped(u.cached), grouped(u.output), grouped(u.reasoning), grouped(u.total)]
+    [row.key.clone(), grouped(row.sessions), grouped(u.input), grouped(u.cached), grouped(u.output), grouped(u.reasoning), grouped(u.total), grouped(row.subagents)]
 }
 
 pub fn render_text(report: Report, range: Range, by: Bucket) -> str {
@@ -37,14 +37,15 @@ pub fn render_text(report: Report, range: Range, by: Bucket) -> str {
             out.push("Output:     ${grouped(u.output)}\n")
             out.push("Reasoning:  ${grouped(u.reasoning)}\n")
             out.push("Total:      ${grouped(u.total)}\n")
+            out.push("Subagents:  ${grouped(report.subagents)}\n")
             return out
         },
         .Day => "day",
         .Month => "month",
     }
-    let lines: Vec<Vec<str>> = [[heading, "sessions", "input", "cached", "output", "reasoning", "total"]]
+    let lines: Vec<Vec<str>> = [[heading, "sessions", "input", "cached", "output", "reasoning", "total", "subagents"]]
     for row in report.rows { lines.push(cells(row)) }
-    lines.push(cells(Row { key: "total", sessions: report.sessions, usage: u }))
+    lines.push(cells(Row { key: "total", sessions: report.sessions, usage: u, subagents: report.subagents }))
 
     let widths: Vec<u64> = Vec.filled(lines[0].len(), 0)
     for line in lines {
@@ -101,7 +102,7 @@ pub fn render_json(report: Report, options: Options, range: Range, root: str) ->
         let u = row.usage
         out.push("    {\n      \"key\": ${quoted(row.key)},\n      \"sessions\": ${row.sessions},\n")
         out.push("      \"input\": ${u.input},\n      \"cached\": ${u.cached},\n      \"output\": ${u.output},\n")
-        out.push("      \"reasoning\": ${u.reasoning},\n      \"total\": ${u.total}\n    }")
+        out.push("      \"reasoning\": ${u.reasoning},\n      \"total\": ${u.total},\n      \"subagents\": ${row.subagents}\n    }")
         out.push(if i + 1 < report.rows.len() { ",\n" } else { "\n" })
     }
     out.push("  ]\n}\n")

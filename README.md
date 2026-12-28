@@ -2,7 +2,7 @@
 
 See how many tokens Codex has used on your machine, by day or month. Written in [Blood](https://blood-lang.org/).
 
-It reads the session files Codex keeps in `~/.codex`. Nothing leaves your machine. The files aren't an official Codex API, so treat the numbers as a good estimate.
+It reads the session files Codex keeps in `~/.codex`, including the ones it has compressed. Nothing leaves your machine. The files aren't an official Codex API, so treat the numbers as a good estimate.
 
 ## Install
 
@@ -32,10 +32,10 @@ codex-usage --by month --json
 ## What is counted
 
 - **Total** is input plus output. Cached tokens are part of input, and reasoning tokens are part of output.
+- **Subagents** are included in the total and also shown on their own. They count toward the session that started them.
+- **Forks and subagents** begin with a copy of their parent's history. That copy is not counted again.
 - Usage belongs to the moment of each response, not to the start of the session.
-- Only `.jsonl` session files are read, and subagent sessions are left out.
-
-This is a direct port of the original [Python script](https://github.com/rtzll/codex-usage/blob/93592b9/codex-usage.py) and prints the same reports.
+- Since September 2026 Codex records the exact usage of every response. For older sessions, usage is worked out from running totals.
 
 ## Develop
 

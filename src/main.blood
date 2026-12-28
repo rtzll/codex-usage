@@ -72,13 +72,6 @@ priv fn expand(root: str) -> str needs { std.sys.Env } {
     if root == "~" { home } else { std.path.join(home, root[2..].clone()) }
 }
 
-/// Reads every file, several at once. A file that vanishes or can't be read counts as empty.
-pub fn read_all(paths: Vec<str>) -> Vec<Rollout> needs { std.sys.Fs, std.tasks.Tasks } {
-    std.tasks.par_map_dynamic(paths, 1) { path =>
-        read_rollout(path) catch { std.sys.IoError { .. } => Rollout {} }
-    }
-}
-
 priv fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
     let .Some(options) = parse_args(std.os.args())? else {
         std.sys.Stdio.write_out(HELP)?
@@ -87,7 +80,10 @@ priv fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std
     let now = std.sys.Clock.wall().ns
     let range = resolve(options, now)?
     let root = expand(options.root)
-    let report = summarize(read_all(discover(root, range, now)?), range, options.by)
+    let report = summarize(read_all(discover(root, range)?), range, options.by)
+    if report.unreadable > 0 {
+        std.sys.Stdio.eprintln("codex-usage: ${report.unreadable} session files could not be read and are not counted")
+    }
     let text = if options.json { render_json(report, options, range, root) } else { render_text(report, range, options.by) }
     std.sys.Stdio.write_out(text)?
 }

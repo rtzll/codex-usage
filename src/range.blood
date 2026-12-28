@@ -103,7 +103,7 @@ pub fn resolve(options: Options, now: i64) -> Range fails { Problem } {
         from_label = raw.clone()
     }
     if options.until is .Some(raw) {
-        range.until = .Some(parse_day(raw)? + DAY_NS - 1_000_000_000)
+        range.until = .Some(parse_day(raw)? + DAY_NS - 1)
         to_label = raw.clone()
     }
     if options.since.is_some() || options.until.is_some() { range.label = "$from_label .. $to_label" }

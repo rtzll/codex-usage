@@ -4,12 +4,16 @@ pub struct Row {
     pub key: str,
     pub sessions: u64 = 0,
     pub usage: Usage = Usage {},
+    /// The part of `usage.total` that subagents used.
+    pub subagents: u64 = 0,
 }
 
 pub struct Report {
     pub rows: Vec<Row> = [],
     pub sessions: u64 = 0,
     pub skipped: u64 = 0,
+    pub unreadable: u64 = 0,
+    pub subagents: u64 = 0,
     pub total: Usage = Usage {},
 }
 
@@ -39,8 +43,10 @@ pub fn summarize(rollouts: Vec<Rollout>, range: Range, by: Bucket) -> Report {
 
     for i in 0..rollouts.len() {
         let rollout = rollouts[i]
-        // Subagent files start with a copy of their parent's token history.
-        if rollout.root != rollout.thread { continue }
+        if rollout.unreadable {
+            report.unreadable += 1
+            continue
+        }
         if !rollout.thread.is_empty() && !threads.insert(rollout.thread.clone()) { continue }
         let session = if rollout.root.is_empty() { "file $i" } else { rollout.root.clone() }
         discovered.insert(session.clone())
@@ -55,6 +61,10 @@ pub fn summarize(rollouts: Vec<Rollout>, range: Range, by: Bucket) -> Report {
             if members.insert("$key $session") { row.sessions += 1 }
             row.usage.add(event.usage)
             report.total.add(event.usage)
+            if rollout.subagent {
+                row.subagents += event.usage.total
+                report.subagents += event.usage.total
+            }
             rows.insert(move key, move row)
         }
     }
