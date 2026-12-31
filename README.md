@@ -35,7 +35,7 @@ It reads the session files Codex keeps in `~/.codex`, including the ones it has 
 
 ## Install
 
-With [Blood](https://github.com/anomalyco/blood) 0.0.25:
+With [Blood](https://github.com/anomalyco/blood) 0.0.28:
 
 ```sh
 blood pkg fetch
