@@ -35,7 +35,7 @@ It reads the session files Codex keeps in `~/.codex`, including the ones it has 
 
 ## Install
 
-With [Blood](https://github.com/anomalyco/blood) 0.0.28:
+Install [Blood](https://github.com/anomalyco/blood) 0.0.30. On ARM64 macOS and Linux, use Apple Clang 17+ or upstream Clang 18+. Then run:
 
 ```sh
 blood pkg fetch

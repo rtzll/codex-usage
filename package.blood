@@ -1,6 +1,6 @@
 Package {
     name: "codex_usage"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     entry: "codex_usage.main"
     caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio, .Tty]
     ffi: Ffi {}
